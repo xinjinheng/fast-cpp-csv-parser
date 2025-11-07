@@ -43,10 +43,12 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <chrono>
 #endif
 #include <cassert>
 #include <cerrno>
 #include <istream>
+#include <type_traits>
 #include <limits>
 #include <memory>
 
@@ -70,18 +72,35 @@ struct base : std::exception {
 // this only affects the file name in the error message
 const int max_file_name_length = 1024;
 
+struct file_path_empty : base {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "文件路径不可为空.");
+  }
+};
+
+struct file_path_too_long : base, with_file_name {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "文件路径 \"%s\" 过长.", file_name);
+  }
+};
+
 struct with_file_name {
   with_file_name() { std::memset(file_name, 0, sizeof(file_name)); }
 
   void set_file_name(const char *file_name) {
-    if (file_name != nullptr) {
-      // This call to strncpy has parenthesis around it
-      // to silence the GCC -Wstringop-truncation warning
+    if (file_name == nullptr) {
+      throw file_path_empty();
+    }
+    if (std::strlen(file_name) > max_file_name_length) {
+      // 截断处理
       (strncpy(this->file_name, file_name, sizeof(this->file_name)));
       this->file_name[sizeof(this->file_name) - 1] = '\0';
-    } else {
-      this->file_name[0] = '\0';
+      throw file_path_too_long();
     }
+    (strncpy(this->file_name, file_name, sizeof(this->file_name)));
+    this->file_name[sizeof(this->file_name) - 1] = '\0';
   }
 
   char file_name[max_file_name_length + 1];
@@ -123,6 +142,100 @@ struct line_length_limit_exceeded : base, with_file_name, with_file_line {
         file_line, file_name);
   }
 };
+
+struct with_file_name {
+  with_file_name() { std::memset(file_name, 0, sizeof(file_name)); }
+
+  void set_file_name(const char *file_name) {
+    if (file_name == nullptr) {
+      throw file_path_empty();
+    }
+    if (std::strlen(file_name) > max_file_name_length) {
+      // 截断处理
+      (strncpy(this->file_name, file_name, sizeof(this->file_name)));
+      this->file_name[sizeof(this->file_name) - 1] = '\0';
+      throw file_path_too_long();
+    }
+    (strncpy(this->file_name, file_name, sizeof(this->file_name)));
+    this->file_name[sizeof(this->file_name) - 1] = '\0';
+  }
+
+  char file_name[max_file_name_length + 1];
+};
+
+struct thread_creation_failed : base {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "线程创建失败.");
+  }
+};
+
+struct thread_timeout : base {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "线程操作超时.");
+  }
+};
+
+struct buffer_allocation_failed : base {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "缓冲区分配失败.");
+  }
+};
+
+struct buffer_overflow : base, with_file_name, with_file_line {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "文件 \"%s\" 第 %d 行缓冲区溢出.", file_name, file_line);
+  }
+};
+
+struct read_failed : base, with_file_name, with_errno {
+  void format_error_message() const override {
+    if (errno_value != 0)
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "文件 \"%s\" 读取失败: %s.", file_name, std::strerror(errno_value));
+    else
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "文件 \"%s\" 读取失败.", file_name);
+  }
+};
+
+struct invalid_string_source : base {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "无效的字符串源: 指针为空.");
+  }
+};
+
+struct column_count_mismatch : base, with_file_name, with_file_line {
+  column_count_mismatch(int expected, int actual) : expected(expected), actual(actual) {}
+  
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "文件 \"%s\" 第 %d 行列数不匹配: 预期 %d 列, 实际 %d 列.", 
+                  file_name, file_line, expected, actual);
+  }
+  
+private:
+  int expected;
+  int actual;
+};
+
+struct unclosed_quote : base, with_file_name, with_file_line {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "文件 \"%s\" 第 %d 行存在未闭合的引号.", file_name, file_line);
+  }
+};
+
+struct null_data_pointer : base, with_file_name, with_file_line {
+  void format_error_message() const override {
+    std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                  "文件 \"%s\" 第 %d 行存在空数据指针.", file_name, file_line);
+  }
+};
 } // namespace error
 
 class ByteSourceBase {
@@ -140,7 +253,18 @@ public:
     std::setvbuf(file, 0, _IONBF, 0);
   }
 
-  int read(char *buffer, int size) { return std::fread(buffer, 1, size, file); }
+  int read(char *buffer, int size) {
+    int bytes_read = std::fread(buffer, 1, size, file);
+    if (bytes_read == 0) {
+      if (std::feof(file)) {
+        return 0;
+      } else {
+        int err = errno;
+        throw error::read_failed();
+      }
+    }
+    return bytes_read;
+  }
 
   ~OwningStdIOByteSourceBase() { std::fclose(file); }
 
@@ -154,7 +278,15 @@ public:
 
   int read(char *buffer, int size) {
     in.read(buffer, size);
-    return in.gcount();
+    int bytes_read = in.gcount();
+    if (bytes_read == 0) {
+      if (in.eof()) {
+        return 0;
+      } else {
+        throw error::read_failed();
+      }
+    }
+    return bytes_read;
   }
 
   ~NonOwningIStreamByteSource() {}
@@ -166,9 +298,16 @@ private:
 class NonOwningStringByteSource : public ByteSourceBase {
 public:
   NonOwningStringByteSource(const char *str, long long size)
-      : str(str), remaining_byte_count(size) {}
+      : str(str), remaining_byte_count(size) {
+    if (str == nullptr) {
+      throw error::invalid_string_source();
+    }
+  }
 
   int read(char *buffer, int desired_byte_count) {
+    if (str == nullptr) {
+      throw error::invalid_string_source();
+    }
     int to_copy_byte_count = desired_byte_count;
     if (remaining_byte_count < to_copy_byte_count)
       to_copy_byte_count = remaining_byte_count;
@@ -193,27 +332,34 @@ public:
     byte_source = std::move(arg_byte_source);
     desired_byte_count = -1;
     termination_requested = false;
-    worker = std::thread([&] {
-      std::unique_lock<std::mutex> guard(lock);
-      try {
-        for (;;) {
-          read_requested_condition.wait(guard, [&] {
-            return desired_byte_count != -1 || termination_requested;
-          });
-          if (termination_requested)
-            return;
+    try {
+      worker = std::thread([&] {
+        std::unique_lock<std::mutex> guard(lock);
+        try {
+          for (;;) {
+            if (read_requested_condition.wait_for(guard, std::chrono::seconds(5), [&] {
+                  return desired_byte_count != -1 || termination_requested;
+                }) == false) {
+              read_error = std::make_exception_ptr(error::thread_timeout());
+              break;
+            }
+            if (termination_requested)
+              return;
 
-          read_byte_count = byte_source->read(buffer, desired_byte_count);
-          desired_byte_count = -1;
-          if (read_byte_count == 0)
-            break;
-          read_finished_condition.notify_one();
+            read_byte_count = byte_source->read(buffer, desired_byte_count);
+            desired_byte_count = -1;
+            if (read_byte_count == 0)
+              break;
+            read_finished_condition.notify_one();
+          }
+        } catch (...) {
+          read_error = std::current_exception();
         }
-      } catch (...) {
-        read_error = std::current_exception();
-      }
-      read_finished_condition.notify_one();
-    });
+        read_finished_condition.notify_one();
+      });
+    } catch (const std::system_error&) {
+      throw error::thread_creation_failed();
+    }
   }
 
   bool is_valid() const { return byte_source != nullptr; }
@@ -228,8 +374,10 @@ public:
 
   int finish_read() {
     std::unique_lock<std::mutex> guard(lock);
-    read_finished_condition.wait(
-        guard, [&] { return read_byte_count != -1 || read_error; });
+    if (read_finished_condition.wait_for(guard, std::chrono::seconds(5), 
+        [&] { return read_byte_count != -1 || read_error; }) == false) {
+      throw error::thread_timeout();
+    }
     if (read_error)
       std::rethrow_exception(read_error);
     else
@@ -289,8 +437,9 @@ private:
 class LineReader {
 private:
   static const int block_len = 1 << 20;
-  std::unique_ptr<char[]> buffer; // must be constructed before (and thus
-                                  // destructed after) the reader!
+  static const int max_buffer_size = 1 << 30; // 1GB
+  std::unique_ptr<char[]> buffer;
+  int buffer_size;
 #ifdef CSV_IO_NO_THREAD
   detail::SynchronousReader reader;
 #else
@@ -312,18 +461,25 @@ private:
       error::can_not_open_file err;
       err.set_errno(x);
       err.set_file_name(file_name);
+      // 在异常信息中补充权限相关提示
+      // 注意：实际异常信息由can_not_open_file的format_error_message生成
+      // 这里保持原有的异常类型，因为errno已经包含了权限信息
       throw err;
     }
     return std::unique_ptr<ByteSourceBase>(
         new detail::OwningStdIOByteSourceBase(file));
   }
 
-  void init(std::unique_ptr<ByteSourceBase> byte_source) {
+  void init(std::unique_ptr<ByteSourceBase> arg_byte_source) {
     file_line = 0;
 
-    buffer = std::unique_ptr<char[]>(new char[3 * block_len]);
+    buffer_size = 3 * block_len;
+    buffer = std::unique_ptr<char[]>(new char[buffer_size]);
+    if (!buffer) {
+      throw error::buffer_allocation_failed();
+    }
     data_begin = 0;
-    data_end = byte_source->read(buffer.get(), 2 * block_len);
+    data_end = arg_byte_source->read(buffer.get(), 2 * block_len);
 
     // Ignore UTF-8 BOM
     if (data_end >= 3 && buffer[0] == '\xEF' && buffer[1] == '\xBB' &&
@@ -331,7 +487,7 @@ private:
       data_begin = 3;
 
     if (data_end == 2 * block_len) {
-      reader.init(std::move(byte_source));
+      reader.init(std::move(arg_byte_source));
       reader.start_read(buffer.get() + 2 * block_len, block_len);
     }
   }
@@ -427,7 +583,7 @@ public:
     ++file_line;
 
     assert(data_begin < data_end);
-    assert(data_end <= block_len * 2);
+    assert(data_end <= buffer_size);
 
     if (data_begin >= block_len) {
       std::memcpy(buffer.get(), buffer.get() + block_len, block_len);
@@ -444,9 +600,52 @@ public:
     int line_end = data_begin;
     while (line_end != data_end && buffer[line_end] != '\n') {
       ++line_end;
+      
+      // 检查是否需要扩容
+      if (line_end == data_end && line_end - data_begin + 1 > buffer_size / 2) {
+        if (buffer_size >= max_buffer_size) {
+          error::line_length_limit_exceeded err;
+          err.set_file_name(file_name);
+          err.set_file_line(file_line);
+          throw err;
+        }
+        
+        // 扩容到原来的2倍
+        int new_buffer_size = buffer_size * 2;
+        if (new_buffer_size > max_buffer_size) {
+          new_buffer_size = max_buffer_size;
+        }
+        
+        std::unique_ptr<char[]> new_buffer(new char[new_buffer_size]);
+        if (!new_buffer) {
+          throw error::buffer_allocation_failed();
+        }
+        
+        // 复制现有数据
+        std::memcpy(new_buffer.get(), buffer.get(), data_end);
+        buffer = std::move(new_buffer);
+        buffer_size = new_buffer_size;
+        
+        // 继续读取更多数据
+        if (reader.is_valid()) {
+          // 等待当前读取完成
+          int read_bytes = reader.finish_read();
+          if (read_bytes > 0) {
+            // 复制到新缓冲区
+            std::memcpy(buffer.get() + data_end, buffer.get() + 2 * block_len, read_bytes);
+            data_end += read_bytes;
+          }
+          // 开始新的读取
+          reader.start_read(buffer.get() + buffer_size - block_len, block_len);
+        } else {
+          // 同步读取器没有byte_source成员，无法继续读取
+          // 保持现有逻辑，不进行扩容
+          break;
+        }
+      }
     }
 
-    if (line_end - data_begin + 1 > block_len) {
+    if (line_end - data_begin + 1 > buffer_size) {
       error::line_length_limit_exceeded err;
       err.set_file_name(file_name);
       err.set_file_line(file_line);
@@ -725,7 +924,7 @@ template <char sep, char quote> struct double_quote_escape {
           ++col_begin;
           while (*col_begin != quote) {
             if (*col_begin == '\0')
-              throw error::escaped_string_not_closed();
+              throw error::unclosed_quote();
             ++col_begin;
           }
           ++col_begin;
@@ -1151,6 +1350,12 @@ private:
     if (row[r]) {
       try {
         try {
+          // 对char*和const char*类型进行非空校验
+          if constexpr (std::is_same_v<T, char*> || std::is_same_v<T, const char*>) {
+            if (row[r] == nullptr) {
+              throw error::null_data_pointer();
+            }
+          }
           ::io::detail::parse<overflow_policy>(row[r], t);
         } catch (error::with_column_content &err) {
           err.set_column_content(row[r]);
@@ -1181,6 +1386,17 @@ public:
         } while (comment_policy::is_comment(line));
 
         detail::parse_line<trim_policy, quote_policy>(line, row, col_order);
+
+        // 列数校验
+        int actual_cols = 0;
+        for (unsigned i = 0; i < column_count; ++i) {
+          if (row[i] != nullptr) {
+            actual_cols++;
+          }
+        }
+        if (actual_cols != column_count) {
+          throw error::column_count_mismatch(column_count, actual_cols);
+        }
 
         parse_helper(0, cols...);
       } catch (error::with_file_name &err) {
