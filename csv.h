@@ -123,10 +123,59 @@ struct line_length_limit_exceeded : base, with_file_name, with_file_line {
         file_line, file_name);
   }
 };
+
+struct null_pointer : base, with_file_name, with_file_line {
+  void format_error_message() const override {
+    std::snprintf(
+        error_message_buffer, sizeof(error_message_buffer),
+        "Null pointer encountered in file \"%s\" at line %d.",
+        file_name, file_line);
+  }
+};
+
+struct network_timeout : base, with_file_name {
+  void format_error_message() const override {
+    std::snprintf(
+        error_message_buffer, sizeof(error_message_buffer),
+        "Network timeout occurred while accessing file \"%s\".",
+        file_name);
+  }
+};
+
+struct out_of_memory : base, with_file_name {
+  void format_error_message() const override {
+    std::snprintf(
+        error_message_buffer, sizeof(error_message_buffer),
+        "Memory allocation failed while processing file \"%s\".",
+        file_name);
+  }
+};
+
+struct io_error : base, with_file_name, with_file_line, with_errno {
+  void format_error_message() const override {
+    if (errno_value != 0)
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "I/O error occurred in file \"%s\" at line %d: %s.",
+                    file_name, file_line, std::strerror(errno_value));
+    else
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "I/O error occurred in file \"%s\" at line %d.",
+                    file_name, file_line);
+  }
+};
 } // namespace error
 
 class ByteSourceBase {
 public:
+  /**
+   * @brief Read up to size bytes from the data source into buffer.
+   * @param buffer The buffer to read data into.
+   * @param size The maximum number of bytes to read.
+   * @return The number of bytes actually read, or 0 if end of file is reached.
+   * @throw io::error::null_pointer if buffer is null.
+   * @throw io::error::io_error if an I/O error occurs.
+   * @throw io::error::network_timeout if a network timeout occurs (for network-based sources).
+   */
   virtual int read(char *buffer, int size) = 0;
   virtual ~ByteSourceBase() {}
 };
@@ -136,24 +185,56 @@ namespace detail {
 class OwningStdIOByteSourceBase : public ByteSourceBase {
 public:
   explicit OwningStdIOByteSourceBase(FILE *file) : file(file) {
+    if (file == nullptr) {
+      throw error::null_pointer();
+    }
     // Tell the std library that we want to do the buffering ourself.
     std::setvbuf(file, 0, _IONBF, 0);
   }
 
-  int read(char *buffer, int size) { return std::fread(buffer, 1, size, file); }
+  int read(char *buffer, int size) {
+    if (buffer == nullptr) {
+      throw error::null_pointer();
+    }
+    if (size < 0) {
+      return 0;
+    }
+    size_t result = std::fread(buffer, 1, size, file);
+    if (result != static_cast<size_t>(size) && ferror(file)) {
+      error::io_error err;
+      err.set_errno(errno);
+      throw err;
+    }
+    return static_cast<int>(result);
+  }
 
-  ~OwningStdIOByteSourceBase() { std::fclose(file); }
+  ~OwningStdIOByteSourceBase() {
+    if (file != nullptr) {
+      std::fclose(file);
+    }
+  }
 
 private:
   FILE *file;
-};
+}
 
 class NonOwningIStreamByteSource : public ByteSourceBase {
 public:
   explicit NonOwningIStreamByteSource(std::istream &in) : in(in) {}
 
   int read(char *buffer, int size) {
+    if (buffer == nullptr) {
+      throw error::null_pointer();
+    }
+    if (size < 0) {
+      return 0;
+    }
     in.read(buffer, size);
+    if (in.fail() && !in.eof()) {
+      error::io_error err;
+      err.set_errno(errno);
+      throw err;
+    }
     return in.gcount();
   }
 
@@ -161,20 +242,32 @@ public:
 
 private:
   std::istream &in;
-};
+}
 
 class NonOwningStringByteSource : public ByteSourceBase {
 public:
   NonOwningStringByteSource(const char *str, long long size)
-      : str(str), remaining_byte_count(size) {}
+      : str(str), remaining_byte_count(size) {
+    if (str == nullptr && size > 0) {
+      throw error::null_pointer();
+    }
+  }
 
   int read(char *buffer, int desired_byte_count) {
+    if (buffer == nullptr) {
+      throw error::null_pointer();
+    }
+    if (desired_byte_count < 0) {
+      return 0;
+    }
     int to_copy_byte_count = desired_byte_count;
     if (remaining_byte_count < to_copy_byte_count)
       to_copy_byte_count = remaining_byte_count;
-    std::memcpy(buffer, str, to_copy_byte_count);
-    remaining_byte_count -= to_copy_byte_count;
-    str += to_copy_byte_count;
+    if (to_copy_byte_count > 0) {
+      std::memcpy(buffer, str, to_copy_byte_count);
+      remaining_byte_count -= to_copy_byte_count;
+      str += to_copy_byte_count;
+    }
     return to_copy_byte_count;
   }
 
@@ -183,25 +276,47 @@ public:
 private:
   const char *str;
   long long remaining_byte_count;
-};
+}
 
 #ifndef CSV_IO_NO_THREAD
 class AsynchronousReader {
 public:
+  AsynchronousReader() : termination_requested(false), read_error(nullptr), buffer(nullptr), desired_byte_count(-1), read_byte_count(-1) {}
+
+  AsynchronousReader(const AsynchronousReader &) = delete;
+  AsynchronousReader &operator=(const AsynchronousReader &) = delete;
+
   void init(std::unique_ptr<ByteSourceBase> arg_byte_source) {
+    if (arg_byte_source == nullptr) {
+      throw error::null_pointer();
+    }
     std::unique_lock<std::mutex> guard(lock);
+    if (byte_source != nullptr) {
+      // Already initialized
+      return;
+    }
     byte_source = std::move(arg_byte_source);
     desired_byte_count = -1;
     termination_requested = false;
-    worker = std::thread([&] {
+    read_error = nullptr;
+    read_byte_count = -1;
+    buffer = nullptr;
+    worker = std::thread([this] {
       std::unique_lock<std::mutex> guard(lock);
       try {
         for (;;) {
-          read_requested_condition.wait(guard, [&] {
+          read_requested_condition.wait(guard, [this] {
             return desired_byte_count != -1 || termination_requested;
           });
           if (termination_requested)
             return;
+
+          if (buffer == nullptr || desired_byte_count <= 0) {
+            read_byte_count = 0;
+            desired_byte_count = -1;
+            read_finished_condition.notify_one();
+            continue;
+          }
 
           read_byte_count = byte_source->read(buffer, desired_byte_count);
           desired_byte_count = -1;
@@ -216,10 +331,20 @@ public:
     });
   }
 
-  bool is_valid() const { return byte_source != nullptr; }
+  bool is_valid() const { 
+    std::unique_lock<std::mutex> guard(lock);
+    return byte_source != nullptr;
+  }
 
   void start_read(char *arg_buffer, int arg_desired_byte_count) {
     std::unique_lock<std::mutex> guard(lock);
+    if (byte_source == nullptr || termination_requested) {
+      return;
+    }
+    if (desired_byte_count != -1) {
+      // Already a read in progress
+      return;
+    }
     buffer = arg_buffer;
     desired_byte_count = arg_desired_byte_count;
     read_byte_count = -1;
@@ -228,23 +353,30 @@ public:
 
   int finish_read() {
     std::unique_lock<std::mutex> guard(lock);
+    if (byte_source == nullptr) {
+      return 0;
+    }
     read_finished_condition.wait(
-        guard, [&] { return read_byte_count != -1 || read_error; });
-    if (read_error)
-      std::rethrow_exception(read_error);
-    else
-      return read_byte_count;
+        guard, [this] { return read_byte_count != -1 || read_error != nullptr; });
+    if (read_error != nullptr) {
+      std::exception_ptr error = read_error;
+      read_error = nullptr;
+      std::rethrow_exception(error);
+    }
+    int result = read_byte_count;
+    read_byte_count = -1;
+    return result;
   }
 
   ~AsynchronousReader() {
-    if (byte_source != nullptr) {
-      {
-        std::unique_lock<std::mutex> guard(lock);
-        termination_requested = true;
-      }
-      read_requested_condition.notify_one();
-      worker.join();
+    std::unique_lock<std::mutex> guard(lock);
+    if (byte_source == nullptr || !worker.joinable()) {
+      return;
     }
+    termination_requested = true;
+    guard.unlock();
+    read_requested_condition.notify_one();
+    worker.join();
   }
 
 private:
@@ -258,7 +390,7 @@ private:
   int desired_byte_count;
   int read_byte_count;
 
-  std::mutex lock;
+  mutable std::mutex lock;
   std::condition_variable read_finished_condition;
   std::condition_variable read_requested_condition;
 };
@@ -266,18 +398,36 @@ private:
 
 class SynchronousReader {
 public:
+  SynchronousReader() : buffer(nullptr), desired_byte_count(-1) {}
+
+  SynchronousReader(const SynchronousReader &) = delete;
+  SynchronousReader &operator=(const SynchronousReader &) = delete;
+
   void init(std::unique_ptr<ByteSourceBase> arg_byte_source) {
+    if (arg_byte_source == nullptr) {
+      throw error::null_pointer();
+    }
     byte_source = std::move(arg_byte_source);
+    buffer = nullptr;
+    desired_byte_count = -1;
   }
 
   bool is_valid() const { return byte_source != nullptr; }
 
   void start_read(char *arg_buffer, int arg_desired_byte_count) {
+    if (byte_source == nullptr) {
+      return;
+    }
     buffer = arg_buffer;
     desired_byte_count = arg_desired_byte_count;
   }
 
-  int finish_read() { return byte_source->read(buffer, desired_byte_count); }
+  int finish_read() {
+    if (byte_source == nullptr || buffer == nullptr || desired_byte_count <= 0) {
+      return 0;
+    }
+    return byte_source->read(buffer, desired_byte_count);
+  }
 
 private:
   std::unique_ptr<ByteSourceBase> byte_source;
@@ -303,6 +453,11 @@ private:
   unsigned file_line;
 
   static std::unique_ptr<ByteSourceBase> open_file(const char *file_name) {
+    if (file_name == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(nullptr);
+      throw err;
+    }
     // We open the file in binary mode as it makes no difference under *nix
     // and under Windows we handle \r\n newlines ourself.
     FILE *file = std::fopen(file_name, "rb");
@@ -319,9 +474,19 @@ private:
   }
 
   void init(std::unique_ptr<ByteSourceBase> byte_source) {
+    if (byte_source == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(file_name);
+      throw err;
+    }
     file_line = 0;
 
     buffer = std::unique_ptr<char[]>(new char[3 * block_len]);
+    if (buffer == nullptr) {
+      error::out_of_memory err;
+      err.set_file_name(file_name);
+      throw err;
+    }
     data_begin = 0;
     data_end = byte_source->read(buffer.get(), 2 * block_len);
 
@@ -342,6 +507,11 @@ public:
   LineReader &operator=(const LineReader &) = delete;
 
   explicit LineReader(const char *file_name) {
+    if (file_name == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(nullptr);
+      throw err;
+    }
     set_file_name(file_name);
     init(open_file(file_name));
   }
@@ -353,6 +523,11 @@ public:
 
   LineReader(const char *file_name,
              std::unique_ptr<ByteSourceBase> byte_source) {
+    if (file_name == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(nullptr);
+      throw err;
+    }
     set_file_name(file_name);
     init(std::move(byte_source));
   }
@@ -365,6 +540,21 @@ public:
 
   LineReader(const char *file_name, const char *data_begin,
              const char *data_end) {
+    if (file_name == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(nullptr);
+      throw err;
+    }
+    if (data_begin == nullptr || data_end == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(file_name);
+      throw err;
+    }
+    if (data_end < data_begin) {
+      error::io_error err;
+      err.set_file_name(file_name);
+      throw err;
+    }
     set_file_name(file_name);
     init(std::unique_ptr<ByteSourceBase>(new detail::NonOwningStringByteSource(
         data_begin, data_end - data_begin)));
@@ -372,24 +562,54 @@ public:
 
   LineReader(const std::string &file_name, const char *data_begin,
              const char *data_end) {
+    if (data_begin == nullptr || data_end == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(file_name.c_str());
+      throw err;
+    }
+    if (data_end < data_begin) {
+      error::io_error err;
+      err.set_file_name(file_name.c_str());
+      throw err;
+    }
     set_file_name(file_name.c_str());
     init(std::unique_ptr<ByteSourceBase>(new detail::NonOwningStringByteSource(
         data_begin, data_end - data_begin)));
   }
 
   LineReader(const char *file_name, FILE *file) {
+    if (file_name == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(nullptr);
+      throw err;
+    }
+    if (file == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(file_name);
+      throw err;
+    }
     set_file_name(file_name);
     init(std::unique_ptr<ByteSourceBase>(
         new detail::OwningStdIOByteSourceBase(file)));
   }
 
   LineReader(const std::string &file_name, FILE *file) {
+    if (file == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(file_name.c_str());
+      throw err;
+    }
     set_file_name(file_name.c_str());
     init(std::unique_ptr<ByteSourceBase>(
         new detail::OwningStdIOByteSourceBase(file)));
   }
 
   LineReader(const char *file_name, std::istream &in) {
+    if (file_name == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(nullptr);
+      throw err;
+    }
     set_file_name(file_name);
     init(std::unique_ptr<ByteSourceBase>(
         new detail::NonOwningIStreamByteSource(in)));
@@ -424,6 +644,13 @@ public:
     if (data_begin == data_end)
       return nullptr;
 
+    if (buffer == nullptr) {
+      error::null_pointer err;
+      err.set_file_name(file_name);
+      err.set_file_line(file_line);
+      throw err;
+    }
+
     ++file_line;
 
     assert(data_begin < data_end);
@@ -434,7 +661,13 @@ public:
       data_begin -= block_len;
       data_end -= block_len;
       if (reader.is_valid()) {
-        data_end += reader.finish_read();
+        try {
+          data_end += reader.finish_read();
+        } catch (error::io_error &err) {
+          err.set_file_name(file_name);
+          err.set_file_line(file_line);
+          throw;
+        }
         std::memcpy(buffer.get() + block_len, buffer.get() + 2 * block_len,
                     block_len);
         reader.start_read(buffer.get() + 2 * block_len, block_len);
@@ -786,11 +1019,15 @@ struct set_to_max_on_overflow {
 namespace detail {
 template <class quote_policy>
 void chop_next_column(char *&line, char *&col_begin, char *&col_end) {
-  assert(line != nullptr);
+  if (line == nullptr) {
+    col_begin = nullptr;
+    col_end = nullptr;
+    return;
+  }
 
   col_begin = line;
   // the col_begin + (... - col_begin) removes the constness
-  col_end =
+  col_end = 
       col_begin + (quote_policy::find_next_column_end(col_begin) - col_begin);
 
   if (*col_end == '\0') {
@@ -804,6 +1041,9 @@ void chop_next_column(char *&line, char *&col_begin, char *&col_end) {
 template <class trim_policy, class quote_policy>
 void parse_line(char *line, char **sorted_col,
                 const std::vector<int> &col_order) {
+  if (sorted_col == nullptr) {
+    throw ::io::error::null_pointer();
+  }
   for (int i : col_order) {
     if (line == nullptr)
       throw ::io::error::too_few_columns();
@@ -811,6 +1051,9 @@ void parse_line(char *line, char **sorted_col,
     chop_next_column<quote_policy>(line, col_begin, col_end);
 
     if (i != -1) {
+      if (i < 0 || sorted_col + i == nullptr) {
+        throw ::io::error::null_pointer();
+      }
       trim_policy::trim(col_begin, col_end);
       quote_policy::unescape(col_begin, col_end);
 
@@ -825,6 +1068,9 @@ template <unsigned column_count, class trim_policy, class quote_policy>
 void parse_header_line(char *line, std::vector<int> &col_order,
                        const std::string *col_name,
                        ignore_column ignore_policy) {
+  if (col_name == nullptr) {
+    throw ::io::error::null_pointer();
+  }
   col_order.clear();
 
   bool found[column_count];
@@ -1101,15 +1347,29 @@ public:
           throw error::header_missing();
       } while (comment_policy::is_comment(line));
 
+      if (line == nullptr) {
+        error::null_pointer err;
+        err.set_file_name(in.get_truncated_file_name());
+        err.set_file_line(in.get_file_line());
+        throw err;
+      }
+
       detail::parse_header_line<column_count, trim_policy, quote_policy>(
           line, col_order, column_names, ignore_policy);
     } catch (error::with_file_name &err) {
       err.set_file_name(in.get_truncated_file_name());
       throw;
+    } catch (error::with_file_line &err) {
+      err.set_file_line(in.get_file_line());
+      throw;
+    } catch (error::with_column_name &err) {
+      err.set_file_name(in.get_truncated_file_name());
+      throw;
     }
   }
 
-  template <class... ColNames> void set_header(ColNames... cols) {
+  template <class... ColNames>
+  void set_header(ColNames... cols) {
     static_assert(sizeof...(ColNames) >= column_count,
                   "not enough column names specified");
     static_assert(sizeof...(ColNames) <= column_count,
@@ -1125,7 +1385,7 @@ public:
     return col_order.end() !=
            std::find(col_order.begin(), col_order.end(),
                      std::find(std::begin(column_names), std::end(column_names),
-                               name) -
+                               name) - 
                          std::begin(column_names));
   }
 
@@ -1165,7 +1425,8 @@ private:
   }
 
 public:
-  template <class... ColType> bool read_row(ColType &... cols) {
+  template <class... ColType>
+  bool read_row(ColType &... cols) {
     static_assert(sizeof...(ColType) >= column_count,
                   "not enough columns specified");
     static_assert(sizeof...(ColType) <= column_count,
@@ -1180,11 +1441,22 @@ public:
             return false;
         } while (comment_policy::is_comment(line));
 
+        if (line == nullptr) {
+          error::null_pointer err;
+          err.set_file_name(in.get_truncated_file_name());
+          err.set_file_line(in.get_file_line());
+          throw err;
+        }
+
         detail::parse_line<trim_policy, quote_policy>(line, row, col_order);
 
         parse_helper(0, cols...);
       } catch (error::with_file_name &err) {
         err.set_file_name(in.get_truncated_file_name());
+        throw;
+      } catch (error::with_column_name &err) {
+        err.set_file_name(in.get_truncated_file_name());
+        err.set_file_line(in.get_file_line());
         throw;
       }
     } catch (error::with_file_line &err) {
