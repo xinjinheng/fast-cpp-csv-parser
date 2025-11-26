@@ -49,8 +49,176 @@
 #include <istream>
 #include <limits>
 #include <memory>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <stdexcept>
 
 namespace io {
+////////////////////////////////////////////////////////////////////////////
+//                               CSVParserConfig                           //
+////////////////////////////////////////////////////////////////////////////
+
+class CSVParserConfig {
+private:
+  std::chrono::seconds network_timeout_ = std::chrono::seconds(30);
+  int io_retry_count_ = 3;
+  std::chrono::seconds io_retry_interval_ = std::chrono::seconds(1);
+  size_t max_memory_allocation_ = 1024 * 1024 * 1024; // 1GB
+  std::function<void(const error::base&)> custom_exception_handler_ = nullptr;
+
+public:
+  CSVParserConfig() = default;
+  CSVParserConfig(const CSVParserConfig&) = default;
+  CSVParserConfig& operator=(const CSVParserConfig&) = default;
+  CSVParserConfig(CSVParserConfig&&) = default;
+  CSVParserConfig& operator=(CSVParserConfig&&) = default;
+  ~CSVParserConfig() = default;
+
+  // Network timeout configuration
+  CSVParserConfig& set_network_timeout(std::chrono::seconds timeout) {
+    network_timeout_ = timeout;
+    return *this;
+  }
+
+  std::chrono::seconds get_network_timeout() const {
+    return network_timeout_;
+  }
+
+  // I/O retry configuration
+  CSVParserConfig& set_io_retry_count(int count) {
+    io_retry_count_ = count;
+    return *this;
+  }
+
+  int get_io_retry_count() const {
+    return io_retry_count_;
+  }
+
+  CSVParserConfig& set_io_retry_interval(std::chrono::seconds interval) {
+    io_retry_interval_ = interval;
+    return *this;
+  }
+
+  std::chrono::seconds get_io_retry_interval() const {
+    return io_retry_interval_;
+  }
+
+  // Memory allocation configuration
+  CSVParserConfig& set_max_memory_allocation(size_t max_size) {
+    max_memory_allocation_ = max_size;
+    return *this;
+  }
+
+  size_t get_max_memory_allocation() const {
+    return max_memory_allocation_;
+  }
+
+  // Custom exception handler configuration
+  CSVParserConfig& set_custom_exception_handler(std::function<void(const error::base&)> handler) {
+    custom_exception_handler_ = handler;
+    return *this;
+  }
+
+  std::function<void(const error::base&)> get_custom_exception_handler() const {
+    return custom_exception_handler_;
+  }
+
+  // Singleton instance for global configuration
+  static CSVParserConfig& get_global_config() {
+    static CSVParserConfig instance;
+    return instance;
+  }
+};
+
+////////////////////////////////////////////////////////////////////////////
+//                                 CSVMonitor                              //
+////////////////////////////////////////////////////////////////////////////
+
+class CSVMonitor {
+private:
+  std::map<std::string, int> exception_count_;
+  std::mutex mutex_;
+
+public:
+  CSVMonitor() = default;
+  CSVMonitor(const CSVMonitor&) = delete;
+  CSVMonitor& operator=(const CSVMonitor&) = delete;
+  CSVMonitor(CSVMonitor&&) = delete;
+  CSVMonitor& operator=(CSVMonitor&&) = delete;
+  ~CSVMonitor() = default;
+
+  // Record an exception
+  void record_exception(const std::string& exception_type) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    exception_count_[exception_type]++;
+  }
+
+  // Get exception count for a specific type
+  int get_exception_count(const std::string& exception_type) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = exception_count_.find(exception_type);
+    return it != exception_count_.end() ? it->second : 0;
+  }
+
+  // Get all exception counts
+  std::map<std::string, int> get_all_exception_counts() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return exception_count_;
+  }
+
+  // Reset all exception counts
+  void reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    exception_count_.clear();
+  }
+
+  // Singleton instance for global monitoring
+  static CSVMonitor& get_global_monitor() {
+    static CSVMonitor instance;
+    return instance;
+  }
+};
+
+// Macro to record exceptions
+#define RECORD_EXCEPTION(exception_type) \
+  io::CSVMonitor::get_global_monitor().record_exception(exception_type);
+
+// Macro to check for null pointers
+#define CHECK_NULL_POINTER(ptr, param_name) \
+  if (ptr == nullptr) { \
+    io::error::null_pointer err; \
+    err.set_function_name(__func__); \
+    err.set_line_number(__LINE__); \
+    err.set_parameter(param_name); \
+    RECORD_EXCEPTION("null_pointer"); \
+    throw err; \
+  }
+
+// Macro to check for memory allocation failure
+#define CHECK_MEMORY_ALLOCATION(ptr, param_name) \
+  if (ptr == nullptr) { \
+    io::error::out_of_memory err; \
+    err.set_function_name(__func__); \
+    err.set_line_number(__LINE__); \
+    err.set_parameter(param_name); \
+    RECORD_EXCEPTION("out_of_memory"); \
+    throw err; \
+  }
+
+// Macro to check for I/O errors
+#define CHECK_IO_ERROR(result, file_name) \
+  if (result == -1 || result == 0) { \
+    int errno_val = errno; \
+    io::error::io_error err; \
+    err.set_file_name(file_name); \
+    err.set_errno(errno_val); \
+    err.set_function_name(__func__); \
+    err.set_line_number(__LINE__); \
+    RECORD_EXCEPTION("io_error"); \
+    throw err; \
+  }
+
 ////////////////////////////////////////////////////////////////////////////
 //                                 LineReader                             //
 ////////////////////////////////////////////////////////////////////////////
@@ -103,24 +271,150 @@ struct with_errno {
   int errno_value;
 };
 
-struct can_not_open_file : base, with_file_name, with_errno {
+struct with_function_name {
+  with_function_name() { std::memset(function_name, 0, sizeof(function_name)); }
+
+  void set_function_name(const char *function_name) {
+    if (function_name != nullptr) {
+      strncpy(this->function_name, function_name, sizeof(this->function_name) - 1);
+      this->function_name[sizeof(this->function_name) - 1] = '\0';
+    } else {
+      this->function_name[0] = '\0';
+    }
+  }
+
+  char function_name[256];
+};
+
+struct with_line_number {
+  with_line_number() { line_number = -1; }
+
+  void set_line_number(int line_number) { this->line_number = line_number; }
+
+  int line_number;
+};
+
+struct with_parameter {
+  with_parameter() { std::memset(parameter, 0, sizeof(parameter)); }
+
+  void set_parameter(const char *parameter) {
+    if (parameter != nullptr) {
+      strncpy(this->parameter, parameter, sizeof(this->parameter) - 1);
+      this->parameter[sizeof(this->parameter) - 1] = '\0';
+    } else {
+      this->parameter[0] = '\0';
+    }
+  }
+
+  char parameter[512];
+};
+
+struct can_not_open_file : base, with_file_name, with_errno, with_function_name, with_line_number {
   void format_error_message() const override {
-    if (errno_value != 0)
-      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
-                    "Can not open file \"%s\" because \"%s\".", file_name,
-                    std::strerror(errno_value));
-    else
-      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
-                    "Can not open file \"%s\".", file_name);
+    if (errno_value != 0) {
+      if (function_name[0] != '\0' && line_number != -1) {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "Can not open file \"%s\" because \"%s\" in function \"%s\" at line %d.",
+                      file_name, std::strerror(errno_value), function_name, line_number);
+      } else {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "Can not open file \"%s\" because \"%s\".", file_name,
+                      std::strerror(errno_value));
+      }
+    } else {
+      if (function_name[0] != '\0' && line_number != -1) {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "Can not open file \"%s\" in function \"%s\" at line %d.",
+                      file_name, function_name, line_number);
+      } else {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "Can not open file \"%s\".", file_name);
+      }
+    }
   }
 };
 
-struct line_length_limit_exceeded : base, with_file_name, with_file_line {
+struct line_length_limit_exceeded : base, with_file_name, with_file_line, with_function_name, with_line_number {
   void format_error_message() const override {
-    std::snprintf(
-        error_message_buffer, sizeof(error_message_buffer),
-        "Line number %d in file \"%s\" exceeds the maximum length of 2^24-1.",
-        file_line, file_name);
+    if (function_name[0] != '\0' && line_number != -1) {
+      std::snprintf(
+          error_message_buffer, sizeof(error_message_buffer),
+          "Line number %d in file \"%s\" exceeds the maximum length of 2^24-1 in function \"%s\" at line %d.",
+          file_line, file_name, function_name, line_number);
+    } else {
+      std::snprintf(
+          error_message_buffer, sizeof(error_message_buffer),
+          "Line number %d in file \"%s\" exceeds the maximum length of 2^24-1.",
+          file_line, file_name);
+    }
+  }
+};
+
+struct null_pointer : base, with_function_name, with_line_number, with_parameter {
+  void format_error_message() const override {
+    if (parameter[0] != '\0') {
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "Null pointer encountered for parameter \"%s\" in function \"%s\" at line %d.",
+                    parameter, function_name, line_number);
+    } else {
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "Null pointer encountered in function \"%s\" at line %d.",
+                    function_name, line_number);
+    }
+  }
+};
+
+struct network_timeout : base, with_file_name, with_function_name, with_line_number {
+  void format_error_message() const override {
+    if (file_name[0] != '\0') {
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "Network timeout when accessing \"%s\" in function \"%s\" at line %d.",
+                    file_name, function_name, line_number);
+    } else {
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "Network timeout in function \"%s\" at line %d.",
+                    function_name, line_number);
+    }
+  }
+};
+
+struct out_of_memory : base, with_function_name, with_line_number, with_parameter {
+  void format_error_message() const override {
+    if (parameter[0] != '\0') {
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "Memory allocation failed for \"%s\" in function \"%s\" at line %d.",
+                    parameter, function_name, line_number);
+    } else {
+      std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                    "Memory allocation failed in function \"%s\" at line %d.",
+                    function_name, line_number);
+    }
+  }
+};
+
+struct io_error : base, with_file_name, with_errno, with_function_name, with_line_number {
+  void format_error_message() const override {
+    if (errno_value != 0) {
+      if (file_name[0] != '\0') {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "I/O error when accessing \"%s\" because \"%s\" in function \"%s\" at line %d.",
+                      file_name, std::strerror(errno_value), function_name, line_number);
+      } else {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "I/O error because \"%s\" in function \"%s\" at line %d.",
+                      std::strerror(errno_value), function_name, line_number);
+      }
+    } else {
+      if (file_name[0] != '\0') {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "I/O error when accessing \"%s\" in function \"%s\" at line %d.",
+                      file_name, function_name, line_number);
+      } else {
+        std::snprintf(error_message_buffer, sizeof(error_message_buffer),
+                      "I/O error in function \"%s\" at line %d.",
+                      function_name, line_number);
+      }
+    }
   }
 };
 } // namespace error
@@ -129,46 +423,156 @@ class ByteSourceBase {
 public:
   virtual int read(char *buffer, int size) = 0;
   virtual ~ByteSourceBase() {}
+
+  // Check if the byte source is valid
+  virtual bool is_valid() const { return true; }
+
+  // Set network timeout
+  virtual void set_network_timeout(std::chrono::seconds timeout) {}
+
+  // Get network timeout
+  virtual std::chrono::seconds get_network_timeout() const { return std::chrono::seconds(0); }
 };
 
 namespace detail {
 
 class OwningStdIOByteSourceBase : public ByteSourceBase {
 public:
-  explicit OwningStdIOByteSourceBase(FILE *file) : file(file) {
+  explicit OwningStdIOByteSourceBase(FILE *file) : file(file), network_timeout_(CSVParserConfig::get_global_config().get_network_timeout()) {
+    CHECK_NULL_POINTER(file, "file");
     // Tell the std library that we want to do the buffering ourself.
     std::setvbuf(file, 0, _IONBF, 0);
   }
 
-  int read(char *buffer, int size) { return std::fread(buffer, 1, size, file); }
+  int read(char *buffer, int size) override {
+    CHECK_NULL_POINTER(buffer, "buffer");
+    if (size < 0) {
+      errno = EINVAL;
+      CHECK_IO_ERROR(-1, "");
+    }
+    if (size == 0) {
+      return 0;
+    }
 
-  ~OwningStdIOByteSourceBase() { std::fclose(file); }
+    // Set timeout for file operation (if supported)
+    // Note: This is a placeholder for actual timeout implementation
+    // Platform-specific code may be needed here
+
+    int result = std::fread(buffer, 1, size, file);
+    if (result == 0 && std::ferror(file)) {
+      int errno_val = errno;
+      io::error::io_error err;
+      err.set_errno(errno_val);
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      RECORD_EXCEPTION("io_error");
+      throw err;
+    }
+    return result;
+  }
+
+  bool is_valid() const override {
+    return file != nullptr;
+  }
+
+  void set_network_timeout(std::chrono::seconds timeout) override {
+    network_timeout_ = timeout;
+  }
+
+  std::chrono::seconds get_network_timeout() const override {
+    return network_timeout_;
+  }
+
+  ~OwningStdIOByteSourceBase() {
+    if (file != nullptr) {
+      std::fclose(file);
+      file = nullptr;
+    }
+  }
 
 private:
   FILE *file;
+  std::chrono::seconds network_timeout_;
 };
 
 class NonOwningIStreamByteSource : public ByteSourceBase {
 public:
-  explicit NonOwningIStreamByteSource(std::istream &in) : in(in) {}
+  explicit NonOwningIStreamByteSource(std::istream &in) : in(in), network_timeout_(CSVParserConfig::get_global_config().get_network_timeout()) {}
 
-  int read(char *buffer, int size) {
+  int read(char *buffer, int size) override {
+    CHECK_NULL_POINTER(buffer, "buffer");
+    if (size < 0) {
+      in.setstate(std::ios::failbit);
+      return 0;
+    }
+    if (size == 0) {
+      return 0;
+    }
+
+    // Set timeout for stream operation (if supported)
+    // Note: This is a placeholder for actual timeout implementation
+    // Platform-specific code or additional stream wrappers may be needed here
+
     in.read(buffer, size);
-    return in.gcount();
+    int result = in.gcount();
+    if (in.fail() && !in.eof()) {
+      io::error::io_error err;
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      RECORD_EXCEPTION("io_error");
+      throw err;
+    }
+    return result;
+  }
+
+  bool is_valid() const override {
+    return in.good() || in.eof();
+  }
+
+  void set_network_timeout(std::chrono::seconds timeout) override {
+    network_timeout_ = timeout;
+  }
+
+  std::chrono::seconds get_network_timeout() const override {
+    return network_timeout_;
   }
 
   ~NonOwningIStreamByteSource() {}
 
 private:
   std::istream &in;
+  std::chrono::seconds network_timeout_;
 };
 
 class NonOwningStringByteSource : public ByteSourceBase {
 public:
   NonOwningStringByteSource(const char *str, long long size)
-      : str(str), remaining_byte_count(size) {}
+      : str(str), remaining_byte_count(size) {
+    CHECK_NULL_POINTER(str, "str");
+    if (size < 0) {
+      io::error::null_pointer err;
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      err.set_parameter("size");
+      RECORD_EXCEPTION("null_pointer");
+      throw err;
+    }
+  }
 
-  int read(char *buffer, int desired_byte_count) {
+  int read(char *buffer, int desired_byte_count) override {
+    CHECK_NULL_POINTER(buffer, "buffer");
+    if (desired_byte_count < 0) {
+      io::error::null_pointer err;
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      err.set_parameter("desired_byte_count");
+      RECORD_EXCEPTION("null_pointer");
+      throw err;
+    }
+    if (desired_byte_count == 0 || remaining_byte_count == 0) {
+      return 0;
+    }
+
     int to_copy_byte_count = desired_byte_count;
     if (remaining_byte_count < to_copy_byte_count)
       to_copy_byte_count = remaining_byte_count;
@@ -176,6 +580,18 @@ public:
     remaining_byte_count -= to_copy_byte_count;
     str += to_copy_byte_count;
     return to_copy_byte_count;
+  }
+
+  bool is_valid() const override {
+    return str != nullptr;
+  }
+
+  void set_network_timeout(std::chrono::seconds timeout) override {
+    // String source doesn't need network timeout
+  }
+
+  std::chrono::seconds get_network_timeout() const override {
+    return std::chrono::seconds(0);
   }
 
   ~NonOwningStringByteSource() {}
@@ -303,6 +719,7 @@ private:
   unsigned file_line;
 
   static std::unique_ptr<ByteSourceBase> open_file(const char *file_name) {
+    CHECK_NULL_POINTER(file_name, "file_name");
     // We open the file in binary mode as it makes no difference under *nix
     // and under Windows we handle \r\n newlines ourself.
     FILE *file = std::fopen(file_name, "rb");
@@ -312,6 +729,9 @@ private:
       error::can_not_open_file err;
       err.set_errno(x);
       err.set_file_name(file_name);
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      RECORD_EXCEPTION("can_not_open_file");
       throw err;
     }
     return std::unique_ptr<ByteSourceBase>(
@@ -319,11 +739,48 @@ private:
   }
 
   void init(std::unique_ptr<ByteSourceBase> byte_source) {
+    CHECK_NULL_POINTER(byte_source.get(), "byte_source");
     file_line = 0;
 
-    buffer = std::unique_ptr<char[]>(new char[3 * block_len]);
+    // Check memory allocation limit
+    size_t buffer_size = 3 * block_len;
+    if (buffer_size > CSVParserConfig::get_global_config().get_max_memory_allocation()) {
+      io::error::out_of_memory err;
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      err.set_parameter("buffer");
+      RECORD_EXCEPTION("out_of_memory");
+      throw err;
+    }
+
+    buffer = std::unique_ptr<char[]>(new char[buffer_size]);
+    CHECK_MEMORY_ALLOCATION(buffer.get(), "buffer");
     data_begin = 0;
-    data_end = byte_source->read(buffer.get(), 2 * block_len);
+
+    // Set network timeout from global config
+    byte_source->set_network_timeout(CSVParserConfig::get_global_config().get_network_timeout());
+
+    // Read initial data with retry logic
+    int retry_count = CSVParserConfig::get_global_config().get_io_retry_count();
+    std::chrono::seconds retry_interval = CSVParserConfig::get_global_config().get_io_retry_interval();
+    int read_result = -1;
+
+    for (int i = 0; i <= retry_count; ++i) {
+      try {
+        read_result = byte_source->read(buffer.get(), 2 * block_len);
+        break; // Success, exit retry loop
+      } catch (const io::error::io_error& e) {
+        if (i == retry_count) {
+          // Last retry failed, rethrow the exception
+          RECORD_EXCEPTION("io_error");
+          throw;
+        }
+        // Wait before next retry
+        std::this_thread::sleep_for(retry_interval);
+      }
+    }
+
+    data_end = read_result;
 
     // Ignore UTF-8 BOM
     if (data_end >= 3 && buffer[0] == '\xEF' && buffer[1] == '\xBB' &&
@@ -365,6 +822,16 @@ public:
 
   LineReader(const char *file_name, const char *data_begin,
              const char *data_end) {
+    CHECK_NULL_POINTER(data_begin, "data_begin");
+    CHECK_NULL_POINTER(data_end, "data_end");
+    if (data_end < data_begin) {
+      io::error::null_pointer err;
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      err.set_parameter("data_end");
+      RECORD_EXCEPTION("null_pointer");
+      throw err;
+    }
     set_file_name(file_name);
     init(std::unique_ptr<ByteSourceBase>(new detail::NonOwningStringByteSource(
         data_begin, data_end - data_begin)));
@@ -372,18 +839,30 @@ public:
 
   LineReader(const std::string &file_name, const char *data_begin,
              const char *data_end) {
+    CHECK_NULL_POINTER(data_begin, "data_begin");
+    CHECK_NULL_POINTER(data_end, "data_end");
+    if (data_end < data_begin) {
+      io::error::null_pointer err;
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      err.set_parameter("data_end");
+      RECORD_EXCEPTION("null_pointer");
+      throw err;
+    }
     set_file_name(file_name.c_str());
     init(std::unique_ptr<ByteSourceBase>(new detail::NonOwningStringByteSource(
         data_begin, data_end - data_begin)));
   }
 
   LineReader(const char *file_name, FILE *file) {
+    CHECK_NULL_POINTER(file, "file");
     set_file_name(file_name);
     init(std::unique_ptr<ByteSourceBase>(
         new detail::OwningStdIOByteSourceBase(file)));
   }
 
   LineReader(const std::string &file_name, FILE *file) {
+    CHECK_NULL_POINTER(file, "file");
     set_file_name(file_name.c_str());
     init(std::unique_ptr<ByteSourceBase>(
         new detail::OwningStdIOByteSourceBase(file)));
@@ -434,10 +913,19 @@ public:
       data_begin -= block_len;
       data_end -= block_len;
       if (reader.is_valid()) {
-        data_end += reader.finish_read();
-        std::memcpy(buffer.get() + block_len, buffer.get() + 2 * block_len,
-                    block_len);
-        reader.start_read(buffer.get() + 2 * block_len, block_len);
+        try {
+          data_end += reader.finish_read();
+          std::memcpy(buffer.get() + block_len, buffer.get() + 2 * block_len,
+                      block_len);
+          reader.start_read(buffer.get() + 2 * block_len, block_len);
+        } catch (const error::base& e) {
+          // Call custom exception handler if set
+          auto handler = CSVParserConfig::get_global_config().get_custom_exception_handler();
+          if (handler) {
+            handler(e);
+          }
+          throw;
+        }
       }
     }
 
@@ -450,6 +938,9 @@ public:
       error::line_length_limit_exceeded err;
       err.set_file_name(file_name);
       err.set_file_line(file_line);
+      err.set_function_name(__func__);
+      err.set_line_number(__LINE__);
+      RECORD_EXCEPTION("line_length_limit_exceeded");
       throw err;
     }
 
@@ -1074,7 +1565,7 @@ public:
   CSVReader &operator=(const CSVReader &);
 
   template <class... Args>
-  explicit CSVReader(Args &&... args) : in(std::forward<Args>(args)...) {
+  explicit CSVReader(Args &&... args) : in(std::forward<Args>(args)...) { 
     std::fill(row, row + column_count, nullptr);
     col_order.resize(column_count);
     for (unsigned i = 0; i < column_count; ++i)
@@ -1172,23 +1663,44 @@ public:
                   "too many columns specified");
     try {
       try {
-
         char *line;
-        do {
-          line = in.next_line();
-          if (!line)
-            return false;
-        } while (comment_policy::is_comment(line));
+        int retry_count = CSVParserConfig::get_global_config().get_io_retry_count();
+        std::chrono::seconds retry_interval = CSVParserConfig::get_global_config().get_io_retry_interval();
 
-        detail::parse_line<trim_policy, quote_policy>(line, row, col_order);
+        for (int i = 0; i <= retry_count; ++i) {
+          try {
+            do {
+              line = in.next_line();
+              if (!line)
+                return false;
+            } while (comment_policy::is_comment(line));
 
-        parse_helper(0, cols...);
+            detail::parse_line<trim_policy, quote_policy>(line, row, col_order);
+            parse_helper(0, cols...);
+            break; // Success, exit retry loop
+          } catch (const io::error::io_error& e) {
+            if (i == retry_count) {
+              // Last retry failed, rethrow the exception
+              RECORD_EXCEPTION("io_error");
+              throw;
+            }
+            // Wait before next retry
+            std::this_thread::sleep_for(retry_interval);
+          }
+        }
       } catch (error::with_file_name &err) {
         err.set_file_name(in.get_truncated_file_name());
         throw;
       }
     } catch (error::with_file_line &err) {
       err.set_file_line(in.get_file_line());
+      throw;
+    } catch (const error::base& e) {
+      // Call custom exception handler if set
+      auto handler = CSVParserConfig::get_global_config().get_custom_exception_handler();
+      if (handler) {
+        handler(e);
+      }
       throw;
     }
 
